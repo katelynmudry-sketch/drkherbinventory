@@ -1223,12 +1223,24 @@ function BulkStockCountView({
       if (herb) coveredHerbIds.add(herb.id);
     }
     const extra: string[] = [];
+    const seenExtraHerbIds = new Set<string>();
     for (const item of inventory) {
       const name = item.herbs?.name;
-      if (name && !coveredHerbIds.has(item.herb_id)) extra.push(name);
+      if (name && !coveredHerbIds.has(item.herb_id) && !seenExtraHerbIds.has(item.herb_id)) {
+        seenExtraHerbIds.add(item.herb_id);
+        extra.push(name);
+      }
     }
-    // Merge and sort everything alphabetically by display name
-    return [...HERB_LIST, ...extra, ...sessionHerbNames.filter(n => !HERB_LIST.map(h => h.toLowerCase()).includes(n.toLowerCase()))].sort((a, b) => {
+    // Merge, dedupe case-insensitively (duplicate rows must never render twice), sort by display name
+    const merged = [...HERB_LIST, ...extra, ...sessionHerbNames];
+    const seenNames = new Set<string>();
+    const unique = merged.filter(n => {
+      const key = n.trim().toLowerCase();
+      if (seenNames.has(key)) return false;
+      seenNames.add(key);
+      return true;
+    });
+    return unique.sort((a, b) => {
       const dispA = herbByName.get(a.toLowerCase()) ? getDisplayName(herbByName.get(a.toLowerCase())!) : a;
       const dispB = herbByName.get(b.toLowerCase()) ? getDisplayName(herbByName.get(b.toLowerCase())!) : b;
       return dispA.localeCompare(dispB, undefined, { sensitivity: 'base' });
