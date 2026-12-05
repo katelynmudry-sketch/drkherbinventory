@@ -1233,11 +1233,15 @@ function BulkStockCountView({
     }
     // Merge, dedupe case-insensitively (duplicate rows must never render twice), sort by display name
     const merged = [...HERB_LIST, ...extra, ...sessionHerbNames];
-    const seenNames = new Set<string>();
+    // Also collapse names that resolve to the same herb record (e.g. duplicate herbs rows
+    // or alias names), keyed by herb id when matched, otherwise by lowercase name.
+    const seenKeys = new Set<string>();
     const unique = merged.filter(n => {
-      const key = n.trim().toLowerCase();
-      if (seenNames.has(key)) return false;
-      seenNames.add(key);
+      const nameKey = n.trim().toLowerCase();
+      const herb = herbByName.get(n.toLowerCase());
+      const key = herb ? `id:${herb.id}` : `name:${nameKey}`;
+      if (seenKeys.has(key)) return false;
+      seenKeys.add(key);
       return true;
     });
     return unique.sort((a, b) => {
@@ -1386,10 +1390,11 @@ function BulkStockCountView({
       if (h.toLowerCase().includes(q)) return true;
       const dbHerb = herbByName.get(h.toLowerCase());
       if (!dbHerb) return false;
-      return (
+      return !!(
         dbHerb.common_name?.toLowerCase().includes(q) ||
         dbHerb.latin_name?.toLowerCase().includes(q) ||
-        dbHerb.pinyin_name?.toLowerCase().includes(q)
+        dbHerb.pinyin_name?.toLowerCase().includes(q) ||
+        getDisplayName(dbHerb).toLowerCase().includes(q)
       );
     });
   }, [search, herbByName, allHerbNames]);
