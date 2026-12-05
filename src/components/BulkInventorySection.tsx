@@ -1158,6 +1158,32 @@ function LbsBadge({ qty, lowThreshold, isOrdered }: { qty: number; lowThreshold:
 
 // ─── Stock Count View ────────────────────────────────────────────────────────
 
+// ─── Stock count draft persistence ───────────────────────────────────────────
+const STOCK_COUNT_DRAFT_KEY = 'herbInventory.stockCountDraft.v1';
+type DraftEntries = Array<[string, number | 'out' | null]>;
+
+function loadStockCountDraft(): { bulk: DraftEntries; bs: DraftEntries; cb: DraftEntries } {
+  try {
+    const raw = sessionStorage.getItem(STOCK_COUNT_DRAFT_KEY);
+    if (raw) {
+      const d = JSON.parse(raw);
+      return { bulk: d.bulk ?? [], bs: d.bs ?? [], cb: d.cb ?? [] };
+    }
+  } catch { /* ignore corrupt or unavailable storage */ }
+  return { bulk: [], bs: [], cb: [] };
+}
+
+function saveStockCountDraft(bulk: DraftEntries, bs: DraftEntries, cb: DraftEntries) {
+  try {
+    if (bulk.length + bs.length + cb.length === 0) sessionStorage.removeItem(STOCK_COUNT_DRAFT_KEY);
+    else sessionStorage.setItem(STOCK_COUNT_DRAFT_KEY, JSON.stringify({ bulk, bs, cb }));
+  } catch { /* storage unavailable: skip */ }
+}
+
+function clearStockCountDraft() {
+  try { sessionStorage.removeItem(STOCK_COUNT_DRAFT_KEY); } catch { /* ignore */ }
+}
+
 function BulkStockCountView({
   inventory,
   backstockInventory,
@@ -1252,15 +1278,20 @@ function BulkStockCountView({
   }, [inventory, herbByName, sessionHerbNames]);
 
   // herbName → selected bulk qty (keyed by herbs.name, looked up via herbByName → herb_id → existingById)
-  const [selections, setSelections] = useState<Map<string, number | 'out' | null>>(() => new Map());
+  // Unsaved edits survive an accidental reload / remount via sessionStorage.
+  const initialDraft = useMemo(() => loadStockCountDraft(), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const [selections, setSelections] = useState<Map<string, number | 'out' | null>>(
+    () => new Map(initialDraft.bulk as [string, number | 'out' | null][]));
   // herbName → selected backstock qty
-  const [backstockSelections, setBackstockSelections] = useState<Map<string, number | null>>(() => new Map());
+  const [backstockSelections, setBackstockSelections] = useState<Map<string, number | null>>(
+    () => new Map(initialDraft.bs as [string, number | null][]));
   // herbName → selected clinic bulk qty
-  const [clinicBulkSelections, setClinicBulkSelections] = useState<Map<string, number | null>>(() => new Map());
+  const [clinicBulkSelections, setClinicBulkSelections] = useState<Map<string, number | null>>(
+    () => new Map(initialDraft.cb as [string, number | null][]));
   // Track which herbs the user has manually tapped so DB sync doesn't overwrite them
-  const [userTouched, setUserTouched] = useState<Set<string>>(() => new Set());
-  const [userTouchedBs, setUserTouchedBs] = useState<Set<string>>(() => new Set());
-  const [userTouchedCb, setUserTouchedCb] = useState<Set<string>>(() => new Set());
+  const [userTouched, setUserTouched] = useState<Set<string>>(() => new Set(initialDraft.bulk.map(([n]) => n)));
+  const [userTouchedBs, setUserTouchedBs] = useState<Set<string>>(() => new Set(initialDraft.bs.map(([n]) => n)));
+  const [userTouchedCb, setUserTouchedCb] = useState<Set<string>>(() => new Set(initialDraft.cb.map(([n]) => n)));
 
   // Sync bulk selections from DB. Looks up by herb_id to avoid name-mismatch bugs.
   useEffect(() => {
@@ -1383,6 +1414,49 @@ function BulkStockCountView({
       return qty !== (existing?.quantity != null ? Number(existing.quantity) : null);
     }).length;
 
+  // ── Unsaved-edit protection ───────────────────────────────────────────────
+  const hasUnsaved = changedCount > 0;
+
+  // Persist touched selections so a reload or remount can restore them.
+  useEffect(() => {
+    saveStockCountDraft(
+      Array.from(selections.entries()).filter(([n, v]) => userTouched.has(n) && v !== null),
+      Array.from(backstockSelections.entries()).filter(([n, v]) => userTouchedBs.has(n) && v !== null),
+      Array.from(clinicBulkSelections.entries()).filter(([n, v]) => userTouchedCb.has(n) && v !== null),
+    );
+  }, [selections, backstockSelections, clinicBulkSelections, userTouched, userTouchedBs, userTouchedCb]);
+
+  // Browser tab close / refresh warning.
+  useEffect(() => {
+    if (!hasUnsaved) return;
+    const handler = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', handler);
+    return () => window.removeEventListener('beforeunload', handler);
+  }, [hasUnsaved]);
+
+  // Phone back swipe / browser back button: keep the user here and ask first.
+  useEffect(() => {
+    if (!hasUnsaved) return;
+    window.history.pushState({ stockCountGuard: true }, '');
+    const onPop = () => {
+      if (window.confirm('You have unsaved stock count edits. Leave without saving?')) {
+        clearStockCountDraft();
+        onExit();
+      } else {
+        window.history.pushState({ stockCountGuard: true }, '');
+      }
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, [hasUnsaved]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Back arrow / Done button: confirm before discarding edits.
+  const requestExit = () => {
+    if (hasUnsaved && !window.confirm('You have unsaved stock count edits. Leave without saving?')) return;
+    clearStockCountDraft();
+    onExit();
+  };
+
   const filteredHerbs = useMemo(() => {
     if (!search.trim()) return allHerbNames;
     const q = search.toLowerCase();
@@ -1488,6 +1562,7 @@ function BulkStockCountView({
 
     const skipped = backstockErrors + clinicBulkErrors;
     const totalSaved = entries.length + bsEntriesToSave.length + cbEntriesToSave.length - skipped;
+    clearStockCountDraft();
     toast.success(`Saved ${totalSaved} change${totalSaved !== 1 ? 's' : ''}${skipped > 0 ? ` (${skipped} skipped)` : ''}`, { duration: 2000 });
   };
 
@@ -1495,7 +1570,7 @@ function BulkStockCountView({
     <div className="space-y-4">
       {/* Header */}
       <div className="flex items-center gap-3">
-        <Button variant="ghost" size="icon" onClick={onExit}>
+        <Button variant="ghost" size="icon" onClick={requestExit}>
           <ArrowLeft className="h-4 w-4" />
         </Button>
         <div>
@@ -1678,7 +1753,7 @@ function BulkStockCountView({
           {changedCount === 0 ? 'No changes' : `${changedCount} change${changedCount !== 1 ? 's' : ''}`}
         </span>
         <div className="flex gap-2">
-          <Button variant="outline" onClick={onExit}>Done</Button>
+          <Button variant="outline" onClick={requestExit}>Done</Button>
           <Button onClick={handleSave} disabled={bulkUpsert.isPending || changedCount === 0}>
             {bulkUpsert.isPending ? 'Saving...' : 'Save Stock Count'}
           </Button>
